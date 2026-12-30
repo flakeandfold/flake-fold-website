@@ -136,12 +136,13 @@ app.post('/create-checkout-session', async (req,res) => {
         selections.some(item => typeof item !== 'string' || !ALLOWED_PASTRIES.has(item))) {
       return res.status(400).json({error:'Please choose exactly four pastries from this collection.'});
     }
-    if (pickupDate !== PICKUP_DATE || typeof pickupTime !== 'string' || !/^([01]\d|2[0-3]):[0-5]\d$/.test(pickupTime)) {
+    const normalizedPickupTime = typeof pickupTime === 'string' ? pickupTime.slice(0, 5) : '';
+if (pickupDate !== PICKUP_DATE || !/^([01]\d|2[0-3]):[0-5]\d$/.test(normalizedPickupTime)) {
       return res.status(400).json({error:'Please choose an available pickup time.'});
     }
     const {data:reserved,error:reserveError} = await supabase.rpc('reserve_pickup_slot', {
       p_pickup_date:PICKUP_DATE,
-      p_pickup_time:pickupTime,
+      p_pickup_time:normalizedPickupTime,
       p_selections:selections,
       p_max_per_slot:MAX_PER_SLOT,
       p_hold_minutes:HOLD_MINUTES
