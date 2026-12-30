@@ -105,6 +105,8 @@ Flake & Fold`;
 
 app.use(express.json());
 app.use(express.static(path.join(__dirname, 'public')));
+app.get('/', (req, res) => res.sendFile(path.join(__dirname, 'index.html')));
+app.get('/success.html', (req, res) => res.sendFile(path.join(__dirname, 'success.html')));
 
 app.get('/api/pickup-slots', async (req,res) => {
   if (!configured()) return res.status(503).json({error:'Pickup scheduling is not connected yet.'});
