@@ -1,4 +1,3 @@
-
 require('dotenv').config();
 const express = require('express');
 const path = require('path');
@@ -26,13 +25,18 @@ const PICKUP_DATE = '2027-02-13';
 const MAX_PER_SLOT = 2;
 const HOLD_MINUTES = 30;
 
-const ALLOWED_PASTRIES = new Set([
-  'Red Velvet Laminated Roll',
-  'White Chocolate Raspberry Roll',
-  'Chocolate Strawberry Croissant',
-  'Almond Croissant',
-  'Traditional Croissant'
-]);
+// Active products in the admin catalog are the single source of truth.
+async function getActiveProducts() {
+  const { data, error } = await supabase
+    .from('bakery_products')
+    .select('id,name,price_cents,inventory_qty,inventory_tracking,active,sort_order')
+    .eq('active', true)
+    .order('sort_order')
+    .order('name');
+
+  if (error) throw error;
+  return data || [];
+}
 
 function configured() {
   return !!(
@@ -121,12 +125,53 @@ app.post('/stripe-webhook', express.raw({ type: 'application/json' }), async (re
         return res.status(500).send('Email claim failed');
       }
 
-      if (shouldSend && reservation?.email && process.env.RESEND_API_KEY) {
+      if (shouldSend && reservation) {
         const saved = Array.isArray(reservation.selections) ? reservation.selections : [];
         const boxes = saved.length && Array.isArray(saved[0]) ? saved : [saved];
         const selections = boxes.flat();
 
-        const message = `Thank you so much for ordering from Flake & Fold!
+        // Deduct sold quantities from the Products catalog.
+        const quantities = {};
+        for (const name of selections) {
+          quantities[name] = (quantities[name] || 0) + 1;
+        }
+
+        for (const [name, quantity] of Object.entries(quantities)) {
+          const { data: product, error: productReadError } = await supabase
+            .from('bakery_products')
+            .select('id,inventory_qty,inventory_tracking')
+            .eq('name', name)
+            .eq('active', true)
+            .maybeSingle();
+
+          if (productReadError) {
+            console.error('Could not read product inventory:', productReadError.message);
+            return res.status(500).send('Product inventory update failed');
+          }
+
+          if (product?.inventory_tracking) {
+            const nextQuantity = Math.max(
+              0,
+              Number(product.inventory_qty || 0) - quantity
+            );
+
+            const { error: productUpdateError } = await supabase
+              .from('bakery_products')
+              .update({
+                inventory_qty: nextQuantity,
+                updated_at: new Date().toISOString()
+              })
+              .eq('id', product.id);
+
+            if (productUpdateError) {
+              console.error('Could not deduct product inventory:', productUpdateError.message);
+              return res.status(500).send('Product inventory update failed');
+            }
+          }
+        }
+
+        if (reservation.email && process.env.RESEND_API_KEY) {
+          const message = `Thank you so much for ordering from Flake & Fold!
 
 Your Layers of Love box:
 ${selections.map((s, i) => `${i + 1}. ${s}`).join('\n')}
@@ -143,23 +188,24 @@ Thank you for supporting my small business!
 With love,
 Flake & Fold`;
 
-        const emailResponse = await fetch('https://api.resend.com/emails', {
-          method: 'POST',
-          headers: {
-            Authorization: `Bearer ${process.env.RESEND_API_KEY}`,
-            'Content-Type': 'application/json'
-          },
-          body: JSON.stringify({
-            from: process.env.EMAIL_FROM,
-            to: [reservation.email],
-            subject: 'Your Flake & Fold pickup details',
-            text: message
-          })
-        });
+          const emailResponse = await fetch('https://api.resend.com/emails', {
+            method: 'POST',
+            headers: {
+              Authorization: `Bearer ${process.env.RESEND_API_KEY}`,
+              'Content-Type': 'application/json'
+            },
+            body: JSON.stringify({
+              from: process.env.EMAIL_FROM,
+              to: [reservation.email],
+              subject: 'Your Flake & Fold pickup details',
+              text: message
+            })
+          });
 
-        if (!emailResponse.ok) {
-          console.error('Resend email failed:', await emailResponse.text());
-          return res.status(500).send('Confirmation email failed');
+          if (!emailResponse.ok) {
+            console.error('Resend email failed:', await emailResponse.text());
+            return res.status(500).send('Confirmation email failed');
+          }
         }
       }
     }
@@ -233,23 +279,25 @@ app.post('/api/admin/login', async (req, res) => {
   });
 });
 
-// Public inventory
+// Public inventory — reads directly from the admin Products catalog.
 app.get('/api/inventory', async (req, res) => {
-  if (!configured()) return res.status(503).json({ error: 'Inventory is not connected.' });
-
-  const { data, error } = await supabase.rpc('get_public_inventory');
-
-  if (error) {
-    console.error('Inventory lookup failed:', error.message);
-    return res.status(500).json({ error: 'Inventory could not be loaded.' });
+  if (!configured()) {
+    return res.status(503).json({ error: 'Inventory is not connected.' });
   }
 
-  res.json({
-    inventory: Object.fromEntries((data || []).map(row => [
-      row.pastry_name,
-      Number(row.available)
-    ]))
-  });
+  try {
+    const products = await getActiveProducts();
+    const inventory = Object.fromEntries(
+      products
+        .filter(product => product.inventory_tracking)
+        .map(product => [product.name, Number(product.inventory_qty || 0)])
+    );
+
+    res.json({ inventory });
+  } catch (error) {
+    console.error('Inventory lookup failed:', error.message);
+    res.status(500).json({ error: 'Inventory could not be loaded.' });
+  }
 });
 
 // Dashboard overview
@@ -359,8 +407,14 @@ app.post('/api/admin/products', requireAdmin, async (req, res) => {
   const price = Number(body.price_cents);
   const stock = Number(body.inventory_qty ?? 0);
 
-  if (!name || name.length > 120 || !Number.isInteger(price) || price < 0 ||
-      !Number.isInteger(stock) || stock < 0) {
+  if (
+    !name ||
+    name.length > 120 ||
+    !Number.isInteger(price) ||
+    price < 0 ||
+    !Number.isInteger(stock) ||
+    stock < 0
+  ) {
     return res.status(400).json({
       error: 'Enter a product name, valid price, and whole-number inventory.'
     });
@@ -392,14 +446,6 @@ app.post('/api/admin/products', requireAdmin, async (req, res) => {
       return res.status(500).json({ error: 'Product could not be saved.' });
     }
 
-    if (payload.inventory_tracking) {
-      await supabase.from('pastry_inventory').upsert({
-        pastry_name: name,
-        available: stock,
-        updated_at: new Date().toISOString()
-      }, { onConflict: 'pastry_name' });
-    }
-
     return res.json({ product: data });
   }
 
@@ -414,14 +460,6 @@ app.post('/api/admin/products', requireAdmin, async (req, res) => {
     return res.status(500).json({ error: 'Product could not be created.' });
   }
 
-  if (payload.inventory_tracking) {
-    await supabase.from('pastry_inventory').upsert({
-      pastry_name: name,
-      available: stock,
-      updated_at: new Date().toISOString()
-    }, { onConflict: 'pastry_name' });
-  }
-
   res.json({ product: data });
 });
 
@@ -431,20 +469,28 @@ app.delete('/api/admin/products/:id', requireAdmin, async (req, res) => {
     .update({ active: false, updated_at: new Date().toISOString() })
     .eq('id', req.params.id);
 
-  if (error) return res.status(500).json({ error: 'Product could not be archived.' });
+  if (error) {
+    return res.status(500).json({ error: 'Product could not be archived.' });
+  }
 
   res.json({ archived: true });
 });
 
-// Inventory management
+// Inventory management — reads and saves the same Products records.
 app.get('/api/admin/inventory', requireAdmin, async (req, res) => {
-  const { data, error } = await supabase.rpc('get_admin_inventory');
+  try {
+    const products = await getActiveProducts();
+    const inventory = Object.fromEntries(
+      products
+        .filter(product => product.inventory_tracking)
+        .map(product => [product.name, Number(product.inventory_qty || 0)])
+    );
 
-  if (error) return res.status(500).json({ error: 'Inventory could not be loaded.' });
-
-  res.json({
-    inventory: Object.fromEntries((data || []).map(r => [r.pastry_name, Number(r.available)]))
-  });
+    res.json({ inventory });
+  } catch (error) {
+    console.error('Admin inventory load failed:', error.message);
+    res.status(500).json({ error: 'Inventory could not be loaded.' });
+  }
 });
 
 app.put('/api/admin/inventory', requireAdmin, async (req, res) => {
@@ -455,26 +501,37 @@ app.put('/api/admin/inventory', requireAdmin, async (req, res) => {
   }
 
   for (const [name, value] of Object.entries(inventory)) {
-    const n = Number(value);
-    if (!name || !Number.isInteger(n) || n < 0 || n > 10000) {
-      return res.status(400).json({ error: 'Enter whole-number quantities from 0 to 10000.' });
+    const quantity = Number(value);
+
+    if (!Number.isInteger(quantity) || quantity < 0 || quantity > 10000) {
+      return res.status(400).json({
+        error: 'Enter whole-number quantities from 0 to 10000.'
+      });
     }
   }
 
-  const { error } = await supabase.rpc('set_admin_inventory', { p_inventory: inventory });
+  try {
+    const products = await getActiveProducts();
 
-  if (error) {
+    for (const product of products.filter(p => p.inventory_tracking)) {
+      if (Object.prototype.hasOwnProperty.call(inventory, product.name)) {
+        const { error } = await supabase
+          .from('bakery_products')
+          .update({
+            inventory_qty: Number(inventory[product.name]),
+            updated_at: new Date().toISOString()
+          })
+          .eq('id', product.id);
+
+        if (error) throw error;
+      }
+    }
+
+    res.json({ saved: true });
+  } catch (error) {
     console.error('Inventory update failed:', error.message);
-    return res.status(500).json({ error: 'Inventory could not be saved.' });
+    res.status(500).json({ error: 'Inventory could not be saved.' });
   }
-
-  for (const [name, value] of Object.entries(inventory)) {
-    await supabase.from('bakery_products')
-      .update({ inventory_qty: Number(value), updated_at: new Date().toISOString() })
-      .eq('name', name);
-  }
-
-  res.json({ saved: true });
 });
 
 // Customers
@@ -548,7 +605,9 @@ app.get('/api/admin/customers', requireAdmin, async (req, res) => {
     byKey.set(key, c);
   }
 
-  res.json({ customers: [...byKey.values()].sort((a, b) => a.name.localeCompare(b.name)) });
+  res.json({
+    customers: [...byKey.values()].sort((a, b) => a.name.localeCompare(b.name))
+  });
 });
 
 // Pickup schedule
@@ -561,7 +620,9 @@ app.get('/api/admin/pickup-schedule', requireAdmin, async (req, res) => {
     .order('pickup_date')
     .order('pickup_time');
 
-  if (error) return res.status(500).json({ error: 'Pickup schedule could not be loaded.' });
+  if (error) {
+    return res.status(500).json({ error: 'Pickup schedule could not be loaded.' });
+  }
 
   res.json({ orders: (data || []).map(adminOrderShape) });
 });
@@ -574,7 +635,9 @@ app.get('/api/admin/reports/production', requireAdmin, async (req, res) => {
     .eq('status', 'paid')
     .neq('order_status', 'cancelled');
 
-  if (error) return res.status(500).json({ error: 'Production report could not be loaded.' });
+  if (error) {
+    return res.status(500).json({ error: 'Production report could not be loaded.' });
+  }
 
   const counts = {};
   let boxCount = 0;
@@ -632,7 +695,7 @@ app.get('/api/pickup-slots', async (req, res) => {
   res.json({ slots });
 });
 
-// Stripe checkout — preserves February box ordering
+// Stripe checkout — preserves February box ordering.
 app.post('/create-checkout-session', async (req, res) => {
   if (!configured()) {
     return res.status(503).json({
@@ -651,32 +714,36 @@ app.post('/create-checkout-session', async (req, res) => {
     if (
       !boxes.length ||
       boxes.length > 10 ||
-      boxes.some(box =>
-        !Array.isArray(box) ||
-        box.length !== 4 ||
-        box.some(item => typeof item !== 'string' || !ALLOWED_PASTRIES.has(item))
-      )
+      boxes.some(box => !Array.isArray(box) || box.length !== 4 ||
+        box.some(item => typeof item !== 'string'))
     ) {
       return res.status(400).json({
         error: 'Choose four pastries in each box. You may order up to ten boxes.'
       });
     }
 
+    const activeProducts = await getActiveProducts();
+    const productNames = new Set(activeProducts.map(product => product.name));
+
+    if (boxes.some(box => box.some(item => !productNames.has(item)))) {
+      return res.status(400).json({
+        error: 'One or more selected pastries are no longer available. Please refresh your box.'
+      });
+    }
+
     const allSelections = boxes.flat();
     const counts = Object.fromEntries(
-      [...ALLOWED_PASTRIES].map(name => [
-        name,
-        allSelections.filter(x => x === name).length
+      activeProducts.map(product => [
+        product.name,
+        allSelections.filter(item => item === product.name).length
       ])
     );
 
-    const { data: inventoryRows, error: inventoryError } =
-      await supabase.rpc('get_public_inventory');
-
-    if (inventoryError) throw inventoryError;
-
     const available = Object.fromEntries(
-      (inventoryRows || []).map(row => [row.pastry_name, Number(row.available)])
+      activeProducts.map(product => [
+        product.name,
+        product.inventory_tracking ? Number(product.inventory_qty || 0) : 10000
+      ])
     );
 
     for (const [name, qty] of Object.entries(counts)) {
@@ -722,6 +789,8 @@ app.post('/create-checkout-session', async (req, res) => {
       mode: 'payment',
       expires_at: Math.floor(Date.now() / 1000) + HOLD_MINUTES * 60,
       customer_creation: 'always',
+      name_collection: { individual: { enabled: true } },
+      phone_number_collection: { enabled: true },
       line_items: [{
         price_data: {
           currency: 'usd',
@@ -756,9 +825,11 @@ app.post('/create-checkout-session', async (req, res) => {
     res.json({ url: session.url });
   } catch (error) {
     console.error('Checkout error:', error.message);
+
     if (reservationId) {
       await supabase.rpc('release_reservation', { p_reservation_id: reservationId });
     }
+
     res.status(500).json({ error: 'Checkout could not be started. Please try again.' });
   }
 });
