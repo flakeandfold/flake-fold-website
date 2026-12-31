@@ -222,6 +222,10 @@ app.get('/success.html', (req, res) => res.sendFile(path.join(__dirname, 'succes
 app.get('/admin', (req, res) => res.sendFile(path.join(__dirname, 'admin.html')));
 app.get('/admin/', (req, res) => res.sendFile(path.join(__dirname, 'admin.html')));
 
+// Public legal pages linked from the website footer.
+app.get('/privacy-policy', (req, res) => res.sendFile(path.join(__dirname, 'privacy-policy.html')));
+app.get('/terms-of-service', (req, res) => res.sendFile(path.join(__dirname, 'terms-of-service.html')));
+
 // Admin authentication
 async function requireAdmin(req, res, next) {
   try {
