@@ -794,7 +794,7 @@ app.post('/create-checkout-session', async (req, res) => {
       line_items: [{
         price_data: {
           currency: 'usd',
-          unit_amount: 3000,
+          unit_amount: 100,
           product_data: {
             name: 'Flake & Fold — Layers of Love Box',
             description: summary
