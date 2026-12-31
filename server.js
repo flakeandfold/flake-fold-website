@@ -273,5 +273,6 @@ app.post('/api/subscribe', async (req,res) => {
 });
 
 app.get('/privacy-policy', (req,res) => res.sendFile(path.join(__dirname, 'privacy-policy.html')));
+app.get('/terms-of-service', (req,res) => res.sendFile(path.join(__dirname, 'terms-of-service.html')));
 
 app.listen(PORT, () => console.log(`Flake & Fold checkout running on port ${PORT}`));
